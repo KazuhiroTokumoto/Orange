@@ -356,6 +356,7 @@ journalctl -u oag-node -f
 | `commit <16進>` | 2〜40 バイトをチェーンに刻む (コミットメント出力) |
 | `pst` | 部分署名取引 (PSBT 相当) |
 | `info` | 繋いでいるノードの状態 |
+| `serve` | 他のソフト向けにウォレットの RPC を開ける (Bitcoin Core と同じ形) |
 
 共通の選択肢:
 
@@ -411,6 +412,54 @@ oag-wallet --network mainnet commit "$(sha256sum release.tar.gz | cut -d' ' -f1)
   「check a file」の欄を出す。ファイルを選ぶと、ブラウザの中でハッシュして
   刻まれた中身と突き合わせる。こちらもファイルは送らない。JS が動かない
   ときは `sha256sum` の出力と見比べる。
+
+### serve — 他のソフトにウォレットを使わせる
+
+0.5.3 から。支払いを受けるサービスやプールが、OAG の入金と出金を自分の
+プログラムから扱うための口を開ける。**呼び出しは Bitcoin Core のウォレットの
+RPC と同じ名前と形である** (`SPEC.md` §16.10)。
+
+```sh
+# ノードは --rpc 付きで、本体を刈らずに (--prune なしで) 動かしておく
+oag-wallet serve --network mainnet --wallet ./wallet.json --datadir ./oag-data
+```
+
+| | すること |
+| --- | --- |
+| `--bind <addr>` | 待ち受ける住所。既定は `127.0.0.1` の 9446 (testnet 19446、regtest 29446) |
+| `--allow-remote` | ループバック以外で待ち受けることを許す。**資金を動かせる口である** |
+| `--walletnotify <コマンド>` | 入出金が見えたとき・入ったブロックが変わったときに実行する。`%s` が txid になる。シェルは通さない |
+
+- **鍵はノードに置かない。** このコマンドが別のプロセスとして持ち、ノードとは
+  RPC でしか話さない。
+- **起動したときは鍵が閉じている。** 送る前に `walletpassphrase` で、決めた
+  秒数だけ開ける。閉じていても `getnewaddress` は使える (開けたときに 1,000 個
+  作り置きしておく)。
+- 初めての起動だけ、作り置きのためにパスフレーズを聞く。2 回目からは聞かない。
+- 合言葉と帳簿は、ウォレットのファイルの隣の `<名前>-serve/` に置く
+  (`.cookie`、`state.json`)。
+- 初めての起動は、ジェネシスから鎖を追う。追い終わるまで (`getwalletinfo` の
+  `scanning` が `false` になるまで) は送らない。
+
+使える手続き: `getwalletinfo`、`getnewaddress`、`getbalance`、
+`validateaddress`、`listunspent`、`listsinceblock`、`listtransactions`、
+`gettransaction`、`sendtoaddress`、`walletpassphrase`、`walletlock`。
+
+```sh
+cookie=$(cat ./wallet-serve/.cookie)
+curl -s -u "$cookie" -X POST -H 'content-type: application/json' \
+  --data '{"jsonrpc":"1.0","id":1,"method":"getnewaddress","params":[]}' \
+  http://127.0.0.1:9446/
+```
+
+Bitcoin Core と違うところ:
+
+- **金額は文字列である** (`"12.5"`)。最小単位が 10^-16 で、JSON の数値では
+  正確に運べないため。送る額を数値で渡したときは、その 10 進の書き表しを読む。
+- 未確定の入金 (mempool にあるもの) は返さない。入金は承認 1 以上から出る。
+- 自分の送金のおつりは、ブロックに入るまで残高に数えない。
+- `listsinceblock` の `removed` を必ず見ること。リオーグで取り消された入金が
+  入る。入金を積み上げる側は、これを見て取り消す。
 
 ### sign / verify — アドレスの持ち主であることを示す
 

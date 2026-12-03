@@ -727,6 +727,25 @@ The wallet re-reads the chain every time, so running `balance` again gives the
 right answer. But **nothing notifies you that a count went down.** Check the
 confirmations **immediately before handing over goods.**
 
+### For services: the wallet RPC
+
+From 0.5.3, `oag-wallet serve` opens a wallet RPC with the same calls as Bitcoin
+Core's (`getnewaddress`, `getbalance`, `listsinceblock`, `sendtoaddress`, ...),
+so a service or a pool can take deposits and pay out from its own programs.
+
+```sh
+oag-wallet serve --network mainnet --wallet ./wallet.json --datadir ./oag-data
+```
+
+- **The keys stay in this process, not in the node.** It starts locked;
+  `walletpassphrase` opens it for a set number of seconds.
+- It listens on 127.0.0.1:9446, with a cookie in `wallet-serve/.cookie`.
+- **Amounts are decimal strings** (`"12.5"`), not JSON numbers.
+- Always read `removed` from `listsinceblock`: deposits undone by a reorg are
+  listed there.
+
+Details are in [docs/COMMANDS.md](docs/COMMANDS.md) and SPEC §16.10.
+
 ### Keeping keys on a separate machine
 
 To keep your keys on a machine that never touches the network, use **partially

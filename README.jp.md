@@ -637,6 +637,26 @@ cargo build --release -p oag-wallet
 出ます。ただし**減ったことを知らせる仕組みはありません。** 承認数は
 **品物を渡す直前に確かめてください。**
 
+### サービス向け: ウォレットの RPC
+
+0.5.3 から、`oag-wallet serve` で、Bitcoin Core と同じ呼び出し
+(`getnewaddress`、`getbalance`、`listsinceblock`、`sendtoaddress` など) の
+ウォレットの RPC を開けられます。サービスやプールが、入金の受け取りと
+支払いを自分のプログラムから扱えます。
+
+```sh
+oag-wallet serve --network mainnet --wallet ./wallet.json --datadir ./oag-data
+```
+
+- **鍵はこのプロセスが持ち、ノードには置きません。** 起動したときは閉じて
+  いて、`walletpassphrase` で決めた秒数だけ開けます。
+- 127.0.0.1:9446 で待ち受け、合言葉は `wallet-serve/.cookie` に置きます。
+- **金額は JSON の数値ではなく、10 進の文字列です** (`"12.5"`)。
+- `listsinceblock` の `removed` は必ず見てください。リオーグで取り消された
+  入金がここに入ります。
+
+詳しくは [docs/COMMANDS.md](docs/COMMANDS.md) と SPEC §16.10 にあります。
+
 ### 鍵を持つ機械を分ける
 
 鍵を持つ機械とノードに繋がる機械を分けたい場合は、**部分署名トランザクション

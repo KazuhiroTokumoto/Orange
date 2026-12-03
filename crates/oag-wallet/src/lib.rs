@@ -2,8 +2,10 @@
 //!
 //! - [`mod@build`] — 支払いの組み立てと署名
 //! - [`keystore`] — 鍵の保管 (パスフレーズで暗号化)
+//! - [`ledger`] — ウォレットの RPC が持つ入出金の帳簿
 //! - [`pst`] — 部分署名トランザクション (PSBT 相当)
 //! - [`seed`] — 種と、そこからの鍵の導出
+//! - `serve` — ウォレットの RPC (`oag-wallet serve`、`cli` のときだけ)
 //!
 //! **ノードとは JSON-RPC でしか話さない。** チェーンの状態を持たず、
 //! 秘密鍵はノードに渡らない。署名はここで済ませ、出来上がったものだけを
@@ -16,10 +18,13 @@ pub mod bip32;
 pub mod bip39;
 pub mod build;
 pub mod keystore;
+pub mod ledger;
 pub mod message;
 pub mod pst;
 pub mod scan;
 pub mod seed;
+#[cfg(feature = "cli")]
+pub mod serve;
 
 pub use bip39::{Bip39Error, Mnemonic};
 pub use build::{build, consolidate, sign, BuildError, Coin, Consolidate, Draft, Spend};

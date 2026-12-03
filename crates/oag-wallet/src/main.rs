@@ -211,6 +211,26 @@ enum Command {
     },
     /// Show the node's state.
     Info,
+    /// Serve a wallet RPC for other software, in the shape of Bitcoin Core's.
+    ///
+    /// Services and pools call getnewaddress, getbalance, listsinceblock,
+    /// sendtoaddress and so on over JSON-RPC. **The keys stay in this process,
+    /// never in the node.** It starts locked; walletpassphrase unlocks it for
+    /// sending. Amounts are decimal strings ("12.5"). See docs/SPEC.md §16.10.
+    Serve {
+        /// Where to listen. Defaults to 127.0.0.1 and the wallet RPC port
+        /// (9446 on mainnet, 19446 on testnet, 29446 on regtest).
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        /// Allow listening on an address other than loopback. Anyone who can
+        /// reach it and holds the cookie can move the funds.
+        #[arg(long)]
+        allow_remote: bool,
+        /// Run this command when a wallet transaction appears or changes. `%s`
+        /// becomes the txid. It is not run through a shell.
+        #[arg(long, value_name = "command")]
+        walletnotify: Option<String>,
+    },
     /// Sign a message with one of this wallet's keys.
     ///
     /// It shows that the key is held. **It moves no coins**, and the signature
@@ -874,6 +894,56 @@ async fn run() -> Result<(), String> {
         }
 
         Command::Pst { action } => pst(&cli.common, network, action).await,
+
+        Command::Serve {
+            bind,
+            allow_remote,
+            walletnotify,
+        } => {
+            use oag_wallet::serve::{port, serve_dir, start, Options};
+            let bind =
+                bind.unwrap_or_else(|| SocketAddr::new(network.rpc_bind_default(), port(network)));
+            if !bind.ip().is_loopback() {
+                if !allow_remote {
+                    return Err(format!(
+                        "{bind} is reachable from other machines, and this port can move funds. \
+                         Pass --allow-remote if that is really what you want."
+                    ));
+                }
+                eprintln!(
+                    "warning: the wallet RPC listens on {bind}. Anyone who can reach it and \
+                     holds the cookie can move the funds."
+                );
+            }
+            let dir = serve_dir(&cli.common.wallet);
+            // 初めての起動はアドレスを作り置きするためにパスフレーズが要る。
+            // 2 回目からは、ファイルで渡されたときだけ使う (作り置きを足す)。
+            let pass = if !dir.join("state.json").exists() || cli.common.passphrase_file.is_some() {
+                Some(passphrase(&cli.common.passphrase_file, "passphrase: ")?)
+            } else {
+                None
+            };
+            let options = Options {
+                network,
+                wallet: cli.common.wallet.clone(),
+                bind,
+                node: cli.common.rpc.unwrap_or_else(|| {
+                    SocketAddr::new(network.rpc_bind_default(), network.rpc_port())
+                }),
+                node_datadir: cli.common.datadir.clone(),
+                walletnotify,
+            };
+            let handle = start(options, pass.as_deref()).await?;
+            drop(pass);
+            println!(
+                "wallet RPC listening on {} (cookie: {})",
+                handle.addr,
+                dir.join(".cookie").display()
+            );
+            println!("it is locked; walletpassphrase unlocks it for sending");
+            std::future::pending::<()>().await;
+            Ok(())
+        }
 
         Command::Info => {
             let client = cli.common.client(network)?;

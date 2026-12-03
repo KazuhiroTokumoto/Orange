@@ -3428,6 +3428,168 @@ second path.
 
 ---
 
+### 16.10 The wallet RPC (`oag-wallet serve`)
+
+From 0.5.3.
+
+This is the port through which outside software (services that take payments,
+pools, exchanges) handles OAG deposits and withdrawals from its own programs. Its
+calls have the same names and shapes as Bitcoin Core's wallet RPC, so code
+written against bitcoind works with small changes.
+
+#### Keys are not kept in the node MUST
+
+As in [§16.1](#161-relationship-with-the-node), **private keys are not handed to
+the node.** The wallet RPC is served by `oag-wallet serve`, a process separate
+from the node. Only this process holds the keys, and it talks to the node only
+through the node's JSON-RPC, as the CLI does.
+
+```text
+outside software ──(wallet RPC)──▶ oag-wallet serve ──(node RPC)──▶ oag-node
+                                    keys only here                 no keys
+```
+
+> **Difference from Bitcoin**: Bitcoin Core keeps the wallet inside the node and
+> answers both on one RPC port. OAG, like Monero, makes the wallet a separate
+> process (the counterpart of `monero-wallet-rpc`). The node is reachable from
+> outside and processes a large volume of outside input, blocks and
+> transactions, every day. Keys are not kept alongside it. A hole in the node
+> does not reach keys held by another process.
+
+#### Listening and authentication
+
+| Item | Default |
+| --- | --- |
+| Port | mainnet 9446, testnet 19446, regtest 29446 |
+| Bind address | loopback only (127.0.0.1) |
+| Authentication | as for the node: a secret made at every start, written to `.cookie` (0600) |
+| Location | `<name>-serve/` next to the wallet file (0700), holding `.cookie` and the ledger `state.json`. Kept apart from the node's data directory so that it never mixes with the node's `.cookie` |
+| HTTP | the same narrow range as the node ([§15.2](#152-what-is-accepted-as-http)) |
+
+Listening on anything other than loopback requires `--allow-remote` and prints a
+warning at start. **This port can move funds.**
+
+The node's `.cookie` is **read again on every call.** The node changes its secret
+at every start, so remembering it would break the connection whenever the node
+restarts.
+
+#### How long the keys stay open
+
+It starts **locked.** Calls that need a signature (`sendtoaddress`) work only after
+`walletpassphrase` has opened the wallet for a given number of seconds. When the
+time is up it locks itself, and `walletlock` locks it at once. This is the same
+as Bitcoin Core.
+
+Deposit addresses must be handed out even while it is locked (an exchange calls
+`getnewaddress` for every user). So **addresses are derived in advance.** When
+it is opened, the next 1,000 are derived and written to the wallet's state
+file, and `getnewaddress` hands them out one at a time. Addresses are public
+values, so they may sit in plaintext. When they run out, it returns an error
+until it is opened again (the same as Bitcoin Core's keypool).
+
+On the very first start there are no prepared addresses, so it asks for the
+passphrase once (from the terminal or `--passphrase-file`,
+[§16.4](#164-how-the-passphrase-is-obtained)). Once they are written, it locks
+straight away.
+
+The passphrase travels through the RPC as the argument of `walletpassphrase`.
+The port is loopback only and needs the secret, so this is treated as Bitcoin
+Core treats it. **It is never logged.**
+
+#### Calls
+
+Names and argument order are the same as Bitcoin Core. Arguments that are not
+used (labels, comments and so on) are accepted and ignored. Only those that
+would change the meaning are refused.
+
+| Name | Arguments | Returns |
+| --- | --- | --- |
+| `getwalletinfo` | none | balance, unconfirmed balance, prepared addresses left, when it locks |
+| `getnewaddress` | `[label]` | a new receiving address |
+| `getbalance` | `["*", min confirmations=1]` | the spendable balance |
+| `validateaddress` | `[address]` | whether it is well formed, and whether it is this wallet's |
+| `listunspent` | `[min confirmations=1, max, [address, …]]` | unspent outputs |
+| `listsinceblock` | `[block hash, target confirmations=1]` | deposits and withdrawals after that block, and what was undone |
+| `listtransactions` | `["*", count=10, skip=0]` | deposits and withdrawals, newest last |
+| `gettransaction` | `[txid]` | one transaction and its confirmations |
+| `sendtoaddress` | `[address, amount]` | the txid of the transaction sent |
+| `walletpassphrase` | `[passphrase, seconds]` | nothing |
+| `walletlock` | none | nothing |
+
+Error codes are also Bitcoin Core's (locked -13, wrong passphrase -14, prepared
+addresses ran out -12, insufficient balance -6, invalid address -5, invalid
+argument -8, unknown method -32601). Requests are accepted with `"jsonrpc": "1.0"`
+as well as `"2.0"`, and answered in the same form. Much software written for
+bitcoind sends 1.0.
+
+Each deposit or withdrawal carries the same fields as in Bitcoin Core
+(`address`, `category` (`receive` / `send`), `amount`, `fee`, `confirmations`,
+`blockhash`, `blockheight`, `txid`, `vout`, `time`).
+
+> **Difference from Bitcoin**: amounts are returned and accepted as **decimal
+> strings in OAG** (`"12.5"`). Bitcoin Core uses JSON numbers, but OAG's
+> smallest unit is 10^-16, which a double cannot carry exactly (the MUST in
+> [§3](#3-currency-units)). Code written for bitcoind needs changing only where
+> it reads and writes amounts. An amount to send given as a JSON number is read
+> from its decimal text. Send amounts a double cannot represent as strings.
+
+#### Following the chain and reorgs
+
+The wallet follows the chain to the tip with the node's `getblockcount`,
+`getblockhash` and `getblock`, and picks up its own outputs and inputs. It writes
+how far it has followed to `state.json`, and the next start continues from
+there. The first start follows from the genesis block. **A node that prunes
+bodies (`--prune`) cannot serve it**, because old blocks cannot be fetched.
+
+The ledger keeps spent outputs too (`ledger` in `oag-wallet`). That is how it
+answers history, and how a reorg restores "who had spent this". The light mode's
+`CoinTracker` cannot restore the outputs an undone block had spent, so it is not
+used here. The ledger remembers the latest 1,440 blocks. A reorg deeper than that
+is followed again from the start.
+
+When the tip changes, it **rolls back to where the parents disagree and then
+moves forward again.** Deposits and withdrawals in rolled-back blocks drop to 0
+confirmations. If a block passed earlier is no longer on the chain,
+`listsinceblock` returns those transactions in `removed` (as Bitcoin Core does).
+**Software that credits deposits must look at this and reverse them.**
+
+Unconfirmed deposits (in the mempool) are not handled. Only deposits and
+withdrawals with 1 or more confirmations are returned. Its own sends are
+returned with 0 confirmations until they are in a block. The change of such a
+send is not counted in the balance until it is in a block.
+
+If one of its own sends has gone from the node's mempool, it is sent again. If
+the node refuses it (another transaction spending the same output got in
+first), it is given up and the outputs it used are freed.
+
+**It does not send until it has caught up with the chain** (until `scanning` in
+`getwalletinfo` is `false`). Otherwise it could try to spend outputs that were
+already spent in the part it has not followed yet.
+
+#### Notifications
+
+With `--walletnotify <command>`, the command is run when a deposit or withdrawal
+of its own first appears, or when the block it is in changes, with `%s` replaced
+by the txid (as in Bitcoin Core). It is not run through a shell; the parts are
+passed as arguments.
+
+#### Rules for sending
+
+It builds transactions as the CLI's `send` does
+([§16.5](#165-deciding-the-fee), [§16.6](#166-what-the-wallet-refuses)). The fee
+rate is the relay minimum, `locktime` is 0, and the change goes back, as with the
+CLI, to this wallet's first address (index 0).
+
+Index 0 is **for change only.** `getnewaddress` hands out from index 1, and an
+output to index 0 inside a transaction that spent its own outputs is not listed
+as a deposit or withdrawal (as Bitcoin Core does not list change). The CLI's
+default address is also index 0, so payments from others to it appear as normal
+deposits.
+
+When it is opened, the indexes handed out are written back to the keystore's
+count of derived keys. That way, opening the same file with the CLI still shows
+the funds sent to the addresses that were handed out.
+
 ## 17. Interoperability and DEXs
 
 ### 17.1 Premises
