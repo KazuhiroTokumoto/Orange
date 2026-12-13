@@ -217,6 +217,13 @@ Jeeves さん (Discord) の要望と、取引所への組み込みのために�
 - 番号 0 はおつり専用。`getnewaddress` は 1 から配る。
 - 鎖を追い終わるまで送らない (`scanning`)。
 
+## ピアが無いときは掘らない (mainnet)
+
+mycelium さん (Discord) のノードが、本物とは違う鎖 (高さ 20 のブロックが別物) を
+持っていた。繋がらないまま掘るとジェネシスから自分だけの鎖ができる。mainnet では
+`--mine` も Stratum の仕事も、ピアが 0 本の間は止める (`Service::lacks_peers`)。
+Bitcoin Core と同じく testnet と regtest には課さない (試験は 1 台で掘る)。
+
 ## まだやっていないこと
 
 頼まれるまで作らない。決めたことと、作るときの注意だけを残す。

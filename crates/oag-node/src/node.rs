@@ -299,6 +299,11 @@ impl Node {
         })
     }
 
+    /// どのネットワークのノードか。
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
     /// ピアの住所帳。
     pub fn addresses(&self) -> &AddressBook {
         &self.addresses

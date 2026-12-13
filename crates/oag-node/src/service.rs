@@ -992,6 +992,8 @@ struct Service {
     mine_until: Option<u64>,
     /// 同期の最中なので採掘を待たせているか。記録を 1 度だけ出すため。
     mining_held: bool,
+    /// ピアが無いので採掘を待たせているか。記録を 1 度だけ出すため。
+    mining_alone_held: bool,
     /// 採掘スレッドの束。掘っていなければ `None`。
     pool: Option<MiningPool>,
     /// いまの束を建てたときのシードエポックと掘り方。
@@ -1140,6 +1142,7 @@ impl NodeService {
                     mining_since: None,
                     mine_until: None,
                     mining_held: false,
+                    mining_alone_held: false,
                     pool: None,
                     pool_built_for: None,
                     mode: MiningMode::light(),
@@ -1244,7 +1247,7 @@ impl Service {
                 }
             }
 
-            if self.mining.is_some() && !self.hold_mining_for_sync() {
+            if self.mining.is_some() && !self.hold_mining() {
                 self.mine();
             } else {
                 // 掘らないなら、採掘スレッドを畳んで次の要求まで眠る。
@@ -1260,6 +1263,42 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// 掘るのを待たせるか。待たせるなら真。
+    ///
+    /// ピアが 1 本も無いとき ([`Service::lacks_peers`]) と、同期の最中に待つ。
+    fn hold_mining(&mut self) -> bool {
+        if self.lacks_peers() {
+            if !self.mining_alone_held {
+                crate::log_mine!(
+                    "no peers, so not mining (a block found now would start a chain of its own)"
+                );
+                self.mining_alone_held = true;
+            }
+            return true;
+        }
+        if self.mining_alone_held {
+            crate::log_mine!("connected to a peer again");
+            self.mining_alone_held = false;
+        }
+        self.hold_mining_for_sync()
+    }
+
+    /// ピアが 1 本も無いので、掘ってはいけないか。
+    ///
+    /// # なぜ掘らないのか
+    ///
+    /// 誰とも繋がっていないノードは、本物の先端を知らない。そこで掘ると、
+    /// **自分だけの鎖を伸ばすことになる。** 当たっても誰にも届かず、繋がった
+    /// 時点で捨てられる。初めての起動で繋がらないまま掘れば、ジェネシスから
+    /// 別の鎖ができる (実際に起きた)。Bitcoin Core も、ピアが無いときは
+    /// `getblocktemplate` を断る。
+    ///
+    /// Bitcoin Core と同じく、mainnet だけに課す。testnet と regtest は、
+    /// 手元で 1 台だけで掘ることがあるので課さない。
+    fn lacks_peers(&self) -> bool {
+        self.node.network() == Network::Mainnet && self.connected.is_empty()
     }
 
     /// 同期の最中なら採掘を待たせる。待たせるなら真。
@@ -1669,6 +1708,7 @@ impl Service {
                 // 待たせていた記録も初めからにする。止めて掛け直したときに
                 // 「追いついた」と出さないため。
                 self.mining_held = false;
+                self.mining_alone_held = false;
                 // 数え直す。始まりの時刻は採掘器が建ってから入れる
                 // ([`Service::ensure_pool`])。
                 self.attempts_base = 0;
@@ -2004,6 +2044,13 @@ impl Service {
     fn mining_job(&self, payout: &Lock, extra_nonce: u64) -> Result<MiningJob, String> {
         if self.light.is_some() {
             return Err("a light node cannot mine".to_string());
+        }
+        // 外の採掘器にも、ピアの無いノードの土台は配らない (Service::lacks_peers)。
+        if self.lacks_peers() {
+            return Err(
+                "the node has no peers, so a block mined now would start a chain of its own"
+                    .to_string(),
+            );
         }
         let template = self
             .node
