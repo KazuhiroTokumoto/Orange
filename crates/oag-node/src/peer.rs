@@ -94,15 +94,15 @@ const QUIET_TIP_SECS: i64 = 300;
 /// 送らない相手が接続を持ち続けられる (Bitcoin Core と同じ 60 秒)。
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// ヘッダの受信のレート制限 (SPEC §10.5)。溜められる数。
+/// 頼んでいないヘッダの受信のレート制限 (SPEC §10.5)。溜められる数。
 ///
-/// こちらが求めたときの 1 回分 ([`MAX_HEADERS`] = 2000) の 2 倍。
+/// こちらが求めていないヘッダを 2 回分 ([`MAX_HEADERS`] = 2000) 溜められる。
 const HEADER_BURST: f64 = 2.0 * MAX_HEADERS as f64;
 
-/// ヘッダの受信のレート制限。1 秒に戻る数。
+/// 頼んでいないヘッダの受信のレート制限。1 秒に戻る数。
 ///
-/// 初期同期で 2000 件ずつ求めても、取り込むのに数秒かかるので届かない。
-/// 頼んでもいないのに速く送り続ける相手だけがここに掛かる。
+/// 初期同期で頼んだヘッダは予算を使わない。頼んでもいないのに速く送り続ける
+/// 相手だけがここに掛かる。
 const HEADERS_PER_SEC: f64 = 1000.0;
 
 /// このノードの名乗り。
@@ -292,6 +292,7 @@ async fn session(
         source,
         peer_height,
         asked_headers_at: 0,
+        header_request_pending: false,
         addr_requests: 0,
         rejected_txs: 0,
         last_body_at: started,
@@ -405,6 +406,8 @@ struct Session {
     peer_height: u64,
     /// 最後に `getheaders` を送った時刻。
     asked_headers_at: i64,
+    /// `getheaders` に対する応答をまだ受け取っていないか。
+    header_request_pending: bool,
     /// この接続で `getaddr` を受けた回数。**応えるのは 1 度だけ。**
     addr_requests: u32,
     /// 受け付けなかったトランザクションの数。記録だけで、切る材料にはしない。
@@ -529,10 +532,13 @@ impl Liveness {
 /// **黙って待っているだけの時間を作らない。**
 const STALL_SECS: i64 = 30;
 
-/// `getheaders` を送り直すまでの間隔。
+/// ヘッダを受け取った後、次に `getheaders` を送るまでの間隔。
 ///
-/// 応答が来ないまま何度も送っても仕方がない。
+/// 応答待ちの間は、間隔にかかわらず重ねて送らない。
 const HEADERS_RETRY_SECS: i64 = 10;
+
+/// `getheaders` に応答がないとき、再試行を許すまでの時間。
+const HEADERS_RESPONSE_TIMEOUT_SECS: i64 = 300;
 
 impl Session {
     /// 相手を出入り禁止にする ([`crate::service::BAN_SECS`])。切るのは
@@ -554,11 +560,23 @@ impl Session {
             return Ok(());
         }
         let now = now();
-        if now - self.asked_headers_at < HEADERS_RETRY_SECS {
+        if !self.can_request_headers(now) {
             return Ok(());
         }
-        self.asked_headers_at = now;
         self.request_headers(handle, out).await
+    }
+
+    fn header_request_is_pending(&mut self, now: i64) -> bool {
+        if self.header_request_pending
+            && now - self.asked_headers_at >= HEADERS_RESPONSE_TIMEOUT_SECS
+        {
+            self.header_request_pending = false;
+        }
+        self.header_request_pending
+    }
+
+    fn can_request_headers(&mut self, now: i64) -> bool {
+        !self.header_request_is_pending(now) && now - self.asked_headers_at >= HEADERS_RETRY_SECS
     }
 
     async fn request_headers(
@@ -566,6 +584,9 @@ impl Session {
         handle: &NodeHandle,
         out: &mpsc::Sender<Message>,
     ) -> Result<(), String> {
+        if self.header_request_is_pending(now()) {
+            return Ok(());
+        }
         let locator = handle.locator().await?;
         send(
             out,
@@ -575,7 +596,18 @@ impl Session {
                 stop: Hash::ZERO,
             }),
         )
-        .await
+        .await?;
+        self.asked_headers_at = now();
+        self.header_request_pending = true;
+        Ok(())
+    }
+
+    fn header_response_allowed(&mut self, count: usize, now: i64) -> bool {
+        if std::mem::take(&mut self.header_request_pending) {
+            true
+        } else {
+            self.header_budget.take(count as f64, now)
+        }
     }
 
     /// 本体の取り寄せを進める。
@@ -626,10 +658,12 @@ impl Session {
         out: &mpsc::Sender<Message>,
     ) -> Result<(), String> {
         let now = now();
-        if now - self.last_tip_at < QUIET_TIP_SECS || now - self.asked_headers_at < QUIET_TIP_SECS {
+        if now - self.last_tip_at < QUIET_TIP_SECS
+            || self.header_request_is_pending(now)
+            || now - self.asked_headers_at < QUIET_TIP_SECS
+        {
             return Ok(());
         }
-        self.asked_headers_at = now;
         self.request_headers(handle, out).await
     }
 
@@ -743,12 +777,13 @@ impl Session {
         headers: Vec<oag_consensus::BlockHeader>,
     ) -> Result<(), String> {
         if headers.is_empty() {
+            self.header_request_pending = false;
             // 相手はもう送るものが無い。本体の取り寄せだけ進める。
             return self.request_bodies(handle, out).await;
         }
         // 頼んでもいないのに速く送り続ける相手は切って、出入りを禁じる
         // (SPEC §10.5)。PoW を確かめる前に見るので、CPU を使わせない。
-        if !self.header_budget.take(headers.len() as f64, now()) {
+        if !self.header_response_allowed(headers.len(), now()) {
             let reason = format!("sent {} headers faster than allowed", headers.len());
             self.punish(handle, &reason).await;
             return Err(reason);
@@ -773,7 +808,6 @@ impl Session {
         // **最後に受け取ったヘッダの後から**求める。ロケータは記憶域の
         // 枝から作るので、普段の求め方では同じ 2000 件が返り続ける。
         if full && accepted.pending > 0 {
-            self.asked_headers_at = now();
             send(
                 out,
                 Message::GetHeaders(GetHeaders {
@@ -783,8 +817,9 @@ impl Session {
                 }),
             )
             .await?;
-        } else if full && accepted.new > 0 {
             self.asked_headers_at = now();
+            self.header_request_pending = true;
+        } else if full && accepted.new > 0 {
             self.request_headers(handle, out).await?;
         }
         self.request_bodies(handle, out).await
@@ -897,8 +932,10 @@ impl Session {
         // 知らないブロックを持っているらしい。ヘッダから確かめる。
         // ハッシュだけでは高さも繋がりも分からないため、本体を直接
         // 求めることはしない。
-        self.asked_headers_at = now();
-        self.request_headers(handle, out).await
+        if self.can_request_headers(now()) {
+            self.request_headers(handle, out).await?;
+        }
+        Ok(())
     }
 
     /// トランザクションを受け取る。
@@ -962,7 +999,7 @@ mod tests {
     #[test]
     fn the_header_budget_allows_a_requested_batch_but_not_a_flood() {
         let mut bucket = TokenBucket::new(HEADER_BURST, HEADERS_PER_SEC, T0);
-        // 求めた分 (2000 件) を 2 回続けて受け取れる。
+        // 2 回分の受信枠がある。
         assert!(bucket.take(MAX_HEADERS as f64, T0));
         assert!(bucket.take(MAX_HEADERS as f64, T0));
         // 3 回目は戻るまで待たされる。
@@ -978,6 +1015,54 @@ mod tests {
         let mut bucket = TokenBucket::new(HEADER_BURST, HEADERS_PER_SEC, T0);
         assert!(!bucket.take(HEADER_BURST + 1.0, T0 + 1_000_000));
         assert!(bucket.take(HEADER_BURST, T0 + 1_000_000));
+    }
+
+    #[test]
+    fn solicited_header_batches_do_not_consume_the_flood_budget() {
+        let mut session = test_session();
+        session.header_request_pending = true;
+
+        assert!(session.header_response_allowed(MAX_HEADERS, T0));
+        assert!(session.header_response_allowed(MAX_HEADERS, T0));
+        assert!(session.header_response_allowed(MAX_HEADERS, T0));
+        assert!(!session.header_response_allowed(MAX_HEADERS, T0));
+    }
+
+    #[test]
+    fn a_pending_headers_request_is_not_repeated() {
+        let mut session = test_session();
+        session.header_request_pending = true;
+        assert!(!session.can_request_headers(T0 + HEADERS_RESPONSE_TIMEOUT_SECS - 1));
+
+        assert!(session.header_response_allowed(MAX_HEADERS, T0));
+        assert!(!session.can_request_headers(T0 + HEADERS_RETRY_SECS - 1));
+        assert!(session.can_request_headers(T0 + HEADERS_RETRY_SECS));
+    }
+
+    #[test]
+    fn a_timed_out_headers_request_can_be_retried() {
+        let mut session = test_session();
+        session.header_request_pending = true;
+        assert!(!session.can_request_headers(T0 + HEADERS_RESPONSE_TIMEOUT_SECS - 1));
+        assert!(session.can_request_headers(T0 + HEADERS_RESPONSE_TIMEOUT_SECS));
+    }
+
+    fn test_session() -> Session {
+        Session {
+            peer: 1,
+            source: None,
+            peer_height: 0,
+            asked_headers_at: T0,
+            header_request_pending: false,
+            addr_requests: 0,
+            rejected_txs: 0,
+            last_body_at: T0,
+            stall_reported: false,
+            behind_since: None,
+            liveness: Liveness::new(T0, 7),
+            last_tip_at: T0,
+            header_budget: TokenBucket::new(HEADER_BURST, HEADERS_PER_SEC, T0),
+        }
     }
 
     #[test]

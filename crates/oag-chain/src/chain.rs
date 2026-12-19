@@ -980,6 +980,9 @@ impl<S: ChainStore> Chain<S> {
                 max: params::MAX_BLOCK_SIZE,
             });
         }
+        if !block.merkle_root_is_valid() {
+            return Err(ValidationError::BadMerkleRoot.into());
+        }
 
         // `admitted` は、ヘッダがすでに記憶域に書かれているか。
         let (entry, admitted) = match self.entry(&hash)? {

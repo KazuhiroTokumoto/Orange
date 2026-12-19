@@ -1164,7 +1164,11 @@ verification MUST come last.**
 ⑥ RandomX verification              (several milliseconds)
 ```
 
-In addition, a per-peer rate limit on header receipt MUST be applied.
+In addition, nodes MUST rate-limit unsolicited headers per peer. Responses to
+`getheaders` MUST NOT count against this limit, and a node MUST NOT issue a
+duplicate `getheaders` while a response is pending. A node MAY retry after
+300 seconds without a response. Overlapping requests can cause legitimate
+synchronization responses to be rejected by the rate limit.
 
 #### Guarding connections and headers (0.5.0)
 
@@ -1177,7 +1181,7 @@ are the implementation's defaults.
 | payload limit during the handshake | 1 KiB | only `version` / `verack` arrive, so 1 MiB is not buffered |
 | inbound connections | 117 | Bitcoin Core's 125 minus the 8 outbound |
 | inbound connections per IP | 4 | loopback is not counted |
-| header rate limit | bursts of 4,000, refilled at 1,000 per second | per peer; checked before any PoW |
+| unsolicited header rate limit | bursts of 4,000, refilled at 1,000 per second | per peer; checked before any PoW; `getheaders` responses do not count |
 | ban | 24 hours | for invalid headers (PoW, difficulty, timestamps, invalid ancestor) or exceeding the rate limit; kept in memory |
 
 When `accept` fails (for example, out of file descriptors), the listener MUST

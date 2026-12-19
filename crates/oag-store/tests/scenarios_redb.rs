@@ -57,6 +57,7 @@ macro_rules! scenario {
 scenario!(starts_at_genesis);
 scenario!(extends_the_tip);
 scenario!(rejects_duplicates);
+scenario!(a_bad_merkle_body_does_not_poison_its_header);
 scenario!(rejects_orphans);
 scenario!(shorter_branch_stays_a_side_chain);
 scenario!(a_heavier_branch_triggers_a_reorg);

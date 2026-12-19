@@ -221,6 +221,34 @@ pub fn rejects_duplicates<S: ChainStore>(store: S) {
     assert_eq!(chain.height().unwrap(), 1);
 }
 
+/// マークルルートが合わない本体を、既知の有効なヘッダに結び付けないこと。
+pub fn a_bad_merkle_body_does_not_poison_its_header<S: ChainStore>(store: S) {
+    let mut chain = open(store);
+    let parent = chain.tip().unwrap().hash;
+    let good = build_on(&chain, parent, 1);
+    let hash = good.header.hash();
+    chain
+        .accept_header(&good.header, &AcceptAnyPow, NOW)
+        .unwrap();
+
+    let mut bad = good.clone();
+    bad.transactions[0].outputs[0].amount = Amount::ZERO;
+    assert_eq!(
+        chain.accept_block(bad, &AcceptAnyPow, NOW),
+        Err(ChainError::Validation(
+            oag_consensus::validate::ValidationError::BadMerkleRoot
+        ))
+    );
+    assert_eq!(chain.store().block(&hash).unwrap(), None);
+    assert_eq!(entry_of(&chain, &hash).status, BlockStatus::HeaderOnly);
+
+    assert_eq!(
+        chain.accept_block(good, &AcceptAnyPow, NOW).unwrap(),
+        AcceptOutcome::ExtendedTip
+    );
+    assert_eq!(chain.tip().unwrap().hash, hash);
+}
+
 /// 親を知らないブロックを拒否すること。
 pub fn rejects_orphans<S: ChainStore>(store: S) {
     let mut chain = open(store);
