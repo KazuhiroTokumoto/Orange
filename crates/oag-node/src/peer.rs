@@ -932,10 +932,7 @@ impl Session {
         // 知らないブロックを持っているらしい。ヘッダから確かめる。
         // ハッシュだけでは高さも繋がりも分からないため、本体を直接
         // 求めることはしない。
-        if self.can_request_headers(now()) {
-            self.request_headers(handle, out).await?;
-        }
-        Ok(())
+        self.request_headers(handle, out).await
     }
 
     /// トランザクションを受け取る。
